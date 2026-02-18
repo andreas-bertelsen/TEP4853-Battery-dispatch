@@ -1,0 +1,9 @@
+pandas
+numpy
+requests
+scikit-learn
+tensorflow
+pulp
+plotly
+kaleido
+python-dateutil
