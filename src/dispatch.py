@@ -32,6 +32,7 @@ def optimize_battery_dispatch(
         revenue_terms.append(price * discharge[t] * dt_hours)
         revenue_terms.append(-price * charge[t] * dt_hours)
         if reserve is not None:
+            # FCR-N symmetric reserve: single payment for bidirectional capacity
             revenue_terms.append(float(fcr_price.iloc[t]) * reserve[t] * dt_hours)
     model += pulp.lpSum(revenue_terms)
 
@@ -41,11 +42,22 @@ def optimize_battery_dispatch(
         model += discharge[t] <= config.max_discharge_mw
         model += soc[t] >= config.min_soc_mwh
         model += soc[t] <= config.capacity_mwh
+        
         if reserve is not None:
-            # Reserve uses discharge headroom
+            # FCR-N symmetric reserve: needs headroom in BOTH directions
+            # Power headroom for discharge (up regulation)
             model += reserve[t] <= config.max_discharge_mw - discharge[t]
+            # Power headroom for charge (down regulation)
+            model += reserve[t] <= config.max_charge_mw - charge[t]
+            
+            # Energy buffer above minimum (for discharge)
             model += (
                 soc[t] - config.min_soc_mwh
+                >= reserve[t] * config.fcr_reserve_duration_hours
+            )
+            # Energy buffer below maximum (for charge)
+            model += (
+                config.capacity_mwh - soc[t]
                 >= reserve[t] * config.fcr_reserve_duration_hours
             )
 
@@ -54,24 +66,13 @@ def optimize_battery_dispatch(
         else:
             prev_soc = soc[t - 1]
 
-        fcr_drain = 0.0
-        if reserve is not None and config.fcr_activation_mwh_per_mw_h > 0:
-            fcr_drain = (
-                reserve[t]
-                * config.fcr_activation_mwh_per_mw_h
-                * dt_hours
-                / config.eta_discharge
-            )
-
+        # Energy balance: FCR-N symmetric reserve has net-zero energy impact
         model += (
             soc[t]
             == prev_soc
             + config.eta_charge * charge[t] * dt_hours
             - discharge[t] * dt_hours / config.eta_discharge
-            - fcr_drain
         )
-
-    model += soc[horizon[-1]] >= config.final_soc_mwh
 
     model.solve(pulp.PULP_CBC_CMD(msg=False))
 

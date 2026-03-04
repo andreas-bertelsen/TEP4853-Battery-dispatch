@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_error
+
+from .config import FORECAST_CONFIG, ForecastConfig
 
 
 try:
@@ -16,17 +17,6 @@ try:
 except Exception:
 	lgb = None
 	_HAS_LIGHTGBM = False
-
-
-@dataclass
-class ForecastConfig:
-	lags_hours: Tuple[int, ...] = (1, 2, 3, 6, 12, 24, 36, 48, 72, 168, 336)
-	windows: Tuple[int, ...] = (24, 48, 168)
-	spike_k: float = 3.0
-	max_missing_ratio: float = 0.1
-	val_window_hours: int = 24 * 28
-	min_train_samples: int = 24 * 60
-	ew_halflife_hours: float = 24.0
 
 
 def _ensure_tz_index(index: pd.DatetimeIndex, default_tz: str) -> pd.DatetimeIndex:
@@ -80,16 +70,42 @@ def _calendar_features(index: pd.DatetimeIndex) -> pd.DataFrame:
 	return pd.DataFrame(data, index=index)
 
 
+def _seasonal_key(index: pd.DatetimeIndex) -> pd.MultiIndex:
+	return pd.MultiIndex.from_arrays(
+		[index.hour, index.dayofweek],
+		names=["hour", "dow"],
+	)
+
+
+def remove_baseline(price_series: pd.Series, baseline: pd.Series) -> pd.Series:
+	key = _seasonal_key(price_series.index)
+	seasonal = baseline.reindex(key).values
+	return price_series - seasonal
+
+
 def _build_feature_frame(
 	price_df: pd.DataFrame,
 	config: ForecastConfig,
 	clip_bounds: Optional[Tuple[float, float]] = None,
+	weather_df: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
 	price = price_df["price"]
 	features = _calendar_features(price.index)
 
+	if weather_df is not None and not weather_df.empty:
+		weather = weather_df.reindex(price.index).copy()
+		weather = weather.interpolate(method="time").ffill().bfill()
+		for col in weather.columns:
+			features[f"wx_{col}"] = weather[col]
+
 	for lag in config.lags_hours:
 		features[f"lag_{lag}"] = price.shift(lag)
+
+	features["delta_vs_yesterday"] = price.shift(1) - price.shift(25)
+	features["ratio_vs_yesterday"] = price.shift(1) / price.shift(25)
+	features["ratio_vs_yesterday"] = (
+		features["ratio_vs_yesterday"].replace([np.inf, -np.inf], np.nan)
+	)
 
 	for window in config.windows:
 		shifted = price.shift(1).rolling(window)
@@ -128,17 +144,19 @@ def _train_model(
 	y_train: pd.Series,
 	X_val: Optional[pd.DataFrame],
 	y_val: Optional[pd.Series],
+	config: ForecastConfig,
 ) -> object:
 	if _HAS_LIGHTGBM:
-		params: Dict[str, object] = {
+		params = {
 			"objective": "regression",
-			"learning_rate": 0.05,
-			"num_leaves": 63,
-			"min_child_samples": 100,
-			"colsample_bytree": 0.8,
-			"subsample": 0.8,
-			"subsample_freq": 1,
-			"n_estimators": 2000,
+			"learning_rate": config.lgb_learning_rate,
+			"num_leaves": config.lgb_num_leaves,
+			"min_child_samples": config.lgb_min_child_samples,
+			"colsample_bytree": config.lgb_colsample_bytree,
+			"subsample": config.lgb_subsample,
+			"subsample_freq": config.lgb_subsample_freq,
+			"n_estimators": config.lgb_n_estimators,
+			"verbosity": config.lgb_verbosity,
 			"random_state": 42,
 		}
 		model = lgb.LGBMRegressor(**params)
@@ -148,7 +166,7 @@ def _train_model(
 				y_train,
 				eval_set=[(X_val, y_val)],
 				eval_metric="mae",
-				callbacks=[lgb.early_stopping(50, verbose=False)],
+				callbacks=[lgb.early_stopping(config.lgb_early_stopping_rounds, verbose=False)],
 			)
 		else:
 			model.fit(X_train, y_train)
@@ -156,10 +174,10 @@ def _train_model(
 
 	model = HistGradientBoostingRegressor(
 		loss="squared_error",
-		learning_rate=0.05,
-		max_depth=8,
-		max_iter=400,
-		min_samples_leaf=50,
+		learning_rate=config.hgb_learning_rate,
+		max_depth=config.hgb_max_depth,
+		max_iter=config.hgb_max_iter,
+		min_samples_leaf=config.hgb_min_samples_leaf,
 		random_state=42,
 	)
 	model.fit(X_train, y_train)
@@ -180,7 +198,7 @@ def _rolling_origin_metrics(
 		print("[forecast] not enough data for rolling-origin evaluation")
 		return
 
-	n_splits = 3
+	n_splits = config.cv_splits
 	total = len(df)
 	val = config.val_window_hours
 	step = val
@@ -197,10 +215,10 @@ def _rolling_origin_metrics(
 		if len(train) < config.min_train_samples or len(val_df) == 0:
 			continue
 
-		model = _train_model(train[feature_cols], train["price"], None, None)
+		model = _train_model(train[feature_cols], train["price"], None, None, config)
 		preds = model.predict(val_df[feature_cols])
 		mae = mean_absolute_error(val_df["price"], preds)
-		rmse = mean_squared_error(val_df["price"], preds, squared=False)
+		rmse = np.sqrt(mean_squared_error(val_df["price"], preds))
 
 		naive_24 = val_df["lag_24"]
 		naive_168 = val_df.get("lag_168")
@@ -224,6 +242,7 @@ def _predict_recursive(
 	clip_bounds: Optional[Tuple[float, float]],
 	feature_cols: List[str],
 	config: ForecastConfig,
+	weather_df: Optional[pd.DataFrame] = None,
 ) -> pd.Series:
 	future_index = pd.date_range(start_ts, periods=horizon_hours, freq="h")
 	future_index = _ensure_tz_index(future_index, start_ts.tzinfo or "UTC")
@@ -237,6 +256,7 @@ def _predict_recursive(
 			extended.to_frame("price"),
 			config,
 			clip_bounds=clip_bounds,
+			weather_df=weather_df,
 		)
 		row = frame.loc[ts, feature_cols]
 		if row.isna().any():
@@ -257,8 +277,16 @@ def forecast_horizon(
 	window_hours: int = 720,
 	debug: bool = False,
 	config: Optional[ForecastConfig] = None,
+	# Optional explicit interval bounds (all timestamps should be timezone-aware)
+	history_start_ts: Optional[pd.Timestamp] = None,
+	history_end_ts: Optional[pd.Timestamp] = None,
+	train_start_ts: Optional[pd.Timestamp] = None,
+	train_end_ts: Optional[pd.Timestamp] = None,
+	val_start_ts: Optional[pd.Timestamp] = None,
+	val_end_ts: Optional[pd.Timestamp] = None,
+	weather_df: Optional[pd.DataFrame] = None,
 ) -> pd.Series:
-	config = config or ForecastConfig()
+	config = config or FORECAST_CONFIG
 
 	if target_ts.tzinfo is None:
 		if isinstance(prices.index, pd.DatetimeIndex) and prices.index.tz is not None:
@@ -268,8 +296,18 @@ def forecast_horizon(
 
 	cleaned = _clean_and_align_prices(prices, default_tz=str(target_ts.tzinfo))
 
-	history_end = target_ts - pd.Timedelta(hours=1)
-	history_start = target_ts - pd.Timedelta(days=lookback_days)
+	# Determine history window (used for feature generation). Prefer explicit bounds
+	# when provided, otherwise fall back to defaults derived from `target_ts`.
+	if history_end_ts is None:
+		history_end = target_ts - pd.Timedelta(hours=1)
+	else:
+		history_end = history_end_ts
+
+	if history_start_ts is None:
+		history_start = target_ts - pd.Timedelta(days=lookback_days)
+	else:
+		history_start = history_start_ts
+
 	history = cleaned.loc[history_start:history_end]
 	if history.empty:
 		raise ValueError("No historical data available for the requested window")
@@ -287,13 +325,37 @@ def forecast_horizon(
 			f"missing={missing_ratio:.2%}, imputed={imputed_ratio:.2%}"
 		)
 
-	train_end = history_end
-	train_start = max(
-		history_start, train_end - pd.Timedelta(hours=window_hours - 1)
-	)
-	train_prices = cleaned.loc[train_start:train_end, "price"]
-	if train_prices.empty:
+	# Determine training window. If explicit train bounds are provided, use them;
+	# otherwise use the default window anchored at `history_end` and limited by
+	# `window_hours`.
+	if train_end_ts is None:
+		train_end = history_end
+	else:
+		train_end = train_end_ts
+
+	if train_start_ts is None:
+		train_start = max(history_start, train_end - pd.Timedelta(hours=window_hours - 1))
+	else:
+		train_start = train_start_ts
+	train_prices_raw = cleaned.loc[train_start:train_end, "price"]
+	if train_prices_raw.empty:
 		raise ValueError("Training window is empty after alignment")
+
+	baseline = (
+		train_prices_raw
+		.to_frame("price")
+		.assign(
+			hour=train_prices_raw.index.hour,
+			dow=train_prices_raw.index.dayofweek,
+		)
+		.groupby(["hour", "dow"])["price"]
+		.mean()
+	)
+
+	cleaned = cleaned.copy()
+	cleaned["price"] = remove_baseline(cleaned["price"], baseline)
+
+	train_prices = cleaned.loc[train_start:train_end, "price"]
 
 	clip_bounds = (
 		float(train_prices.quantile(0.005)),
@@ -304,6 +366,7 @@ def forecast_horizon(
 		cleaned.loc[:train_end],
 		config,
 		clip_bounds=clip_bounds,
+		weather_df=weather_df,
 	)
 	frame = frame.loc[train_start:train_end].dropna()
 	if len(frame) < config.min_train_samples:
@@ -322,22 +385,36 @@ def forecast_horizon(
 
 	X_val = None
 	y_val = None
-	if len(frame) > config.min_train_samples + config.val_window_hours:
-		val_start = -config.val_window_hours
-		train_df = frame.iloc[:val_start]
-		val_df = frame.iloc[val_start:]
-		X_train = train_df[feature_cols]
-		y_train = train_df["price"]
-		X_val = val_df[feature_cols]
-		y_val = val_df["price"]
+	# If explicit validation bounds are provided, use them to slice `frame`.
+	if val_start_ts is not None and val_end_ts is not None:
+		# Ensure the validation window lies within the frame index
+		val_df = frame.loc[val_start_ts:val_end_ts]
+		train_df = frame.loc[: (val_start_ts - pd.Timedelta(hours=1))]
+		if len(val_df) > 0 and len(train_df) > 0:
+			X_train = train_df[feature_cols]
+			y_train = train_df["price"]
+			X_val = val_df[feature_cols]
+			y_val = val_df["price"]
+		else:
+			X_train = frame[feature_cols]
+			y_train = frame["price"]
 	else:
-		X_train = frame[feature_cols]
-		y_train = frame["price"]
+		if len(frame) > config.min_train_samples + config.val_window_hours:
+			val_start = -config.val_window_hours
+			train_df = frame.iloc[:val_start]
+			val_df = frame.iloc[val_start:]
+			X_train = train_df[feature_cols]
+			y_train = train_df["price"]
+			X_val = val_df[feature_cols]
+			y_val = val_df["price"]
+		else:
+			X_train = frame[feature_cols]
+			y_train = frame["price"]
 
-	model = _train_model(X_train, y_train, X_val, y_val)
+	model = _train_model(X_train, y_train, X_val, y_val, config)
 
 	history_prices = cleaned.loc[:history_end, "price"]
-	forecast = _predict_recursive(
+	forecast_resid = _predict_recursive(
 		model,
 		history_prices,
 		target_ts,
@@ -345,6 +422,11 @@ def forecast_horizon(
 		clip_bounds,
 		feature_cols,
 		config,
+		weather_df,
 	)
+
+	future_key = _seasonal_key(forecast_resid.index)
+	seasonal = baseline.reindex(future_key).values
+	forecast = forecast_resid + seasonal
 
 	return forecast
